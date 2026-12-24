@@ -1,0 +1,5 @@
+-- Specs for Halide FFT kernels, reusing dsp_core's proved building blocks.
+
+pub from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32
+pub from Rattle.dsp_core.specs.Complex use cmul_fma32
+pub from Rattle.dsp_core.specs.Fft use dft2_32

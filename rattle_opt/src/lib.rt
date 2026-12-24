@@ -1,0 +1,220 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified AVX2+FMA split-complex FFT kernels (`dft2`, `twiddle`) for Halide FFT,
+//! built directly on `@rattle_dsp_proofs//dsp_core` proved building blocks.
+
+use core::simd::prelude::*;
+
+/// Scalar FMA complex multiply matching `dsp_core::cmul_fma_f32x8`.
+#[inline(always)]
+fn cmul_fma32_scalar(ar: f32, ai: f32, br: f32, bi: f32) -> (f32, f32) {
+    let neg_aibi = -dsp_core::mul32(ai, bi);
+    let re = ar.mul_add(br, neg_aibi);
+    let aibr = dsp_core::mul32(ai, br);
+    let im = ar.mul_add(bi, aibr);
+    (re, im)
+}
+
+/// 8-wide AVX2 radix-2 complex butterfly over split-complex slices (`extern "C"` bridge).
+#[unsafe(no_mangle)]
+pub extern "C" fn halide_fft_dft2_f32(
+    x0r: &[f32],
+    x0i: &[f32],
+    x1r: &[f32],
+    x1i: &[f32],
+    y0r: &mut [f32],
+    y0i: &mut [f32],
+    y1r: &mut [f32],
+    y1i: &mut [f32],
+)
+    requires { length x0r.now ≡ length x0i.now }
+    requires { length x0r.now ≡ length x1r.now }
+    requires { length x0r.now ≡ length x1i.now }
+    requires { length x0r.now ≡ length y0r.old }
+    requires { length x0r.now ≡ length y0i.old }
+    requires { length x0r.now ≡ length y1r.old }
+    requires { length x0r.now ≡ length y1i.old }
+    ensures { length y0r.new ≡ length y0r.old }
+    ensures { length y0i.new ≡ length y0i.old }
+    ensures { length y1r.new ≡ length y1r.old }
+    ensures { length y1i.new ≡ length y1i.old }
+{
+    let n = x0r.len();
+    let mut i16: usize = 0;
+    while i16 + 16 <= n {
+        let vx0r_a = f32x8::from_slice(&x0r[i16..i16 + 8]);
+        let vx0i_a = f32x8::from_slice(&x0i[i16..i16 + 8]);
+        let vx1r_a = f32x8::from_slice(&x1r[i16..i16 + 8]);
+        let vx1i_a = f32x8::from_slice(&x1i[i16..i16 + 8]);
+        let vx0r_b = f32x8::from_slice(&x0r[i16 + 8..i16 + 16]);
+        let vx0i_b = f32x8::from_slice(&x0i[i16 + 8..i16 + 16]);
+        let vx1r_b = f32x8::from_slice(&x1r[i16 + 8..i16 + 16]);
+        let vx1i_b = f32x8::from_slice(&x1i[i16 + 8..i16 + 16]);
+        let ((vy0r_a, vy0i_a), (vy1r_a, vy1i_a)) =
+            dsp_core::dft2_f32x8(vx0r_a, vx0i_a, vx1r_a, vx1i_a);
+        let ((vy0r_b, vy0i_b), (vy1r_b, vy1i_b)) =
+            dsp_core::dft2_f32x8(vx0r_b, vx0i_b, vx1r_b, vx1i_b);
+        vy0r_a.copy_to_slice(&mut y0r[i16..i16 + 8]);
+        vy0i_a.copy_to_slice(&mut y0i[i16..i16 + 8]);
+        vy1r_a.copy_to_slice(&mut y1r[i16..i16 + 8]);
+        vy1i_a.copy_to_slice(&mut y1i[i16..i16 + 8]);
+        vy0r_b.copy_to_slice(&mut y0r[i16 + 8..i16 + 16]);
+        vy0i_b.copy_to_slice(&mut y0i[i16 + 8..i16 + 16]);
+        vy1r_b.copy_to_slice(&mut y1r[i16 + 8..i16 + 16]);
+        vy1i_b.copy_to_slice(&mut y1i[i16 + 8..i16 + 16]);
+        i16 += 16;
+    }
+    let mut i8: usize = i16;
+    while i8 + 8 <= n {
+        let vx0r = f32x8::from_slice(&x0r[i8..i8 + 8]);
+        let vx0i = f32x8::from_slice(&x0i[i8..i8 + 8]);
+        let vx1r = f32x8::from_slice(&x1r[i8..i8 + 8]);
+        let vx1i = f32x8::from_slice(&x1i[i8..i8 + 8]);
+        let ((vy0r, vy0i), (vy1r, vy1i)) = dsp_core::dft2_f32x8(vx0r, vx0i, vx1r, vx1i);
+        vy0r.copy_to_slice(&mut y0r[i8..i8 + 8]);
+        vy0i.copy_to_slice(&mut y0i[i8..i8 + 8]);
+        vy1r.copy_to_slice(&mut y1r[i8..i8 + 8]);
+        vy1i.copy_to_slice(&mut y1i[i8..i8 + 8]);
+        i8 += 8;
+    }
+    let mut it: usize = i8;
+    while it < n {
+        let ((sy0r, sy0i), (sy1r, sy1i)) =
+            dsp_core::dft2_32(x0r[it], x0i[it], x1r[it], x1i[it]);
+        y0r[it] = sy0r;
+        y0i[it] = sy0i;
+        y1r[it] = sy1r;
+        y1i[it] = sy1i;
+        it += 1;
+    }
+}
+
+/// 8-wide AVX2+FMA complex twiddle multiply over split-complex slices (`extern "C"` bridge).
+#[unsafe(no_mangle)]
+pub extern "C" fn halide_fft_twiddle_f32(
+    ar: &[f32],
+    ai: &[f32],
+    br: &[f32],
+    bi: &[f32],
+    or: &mut [f32],
+    oi: &mut [f32],
+)
+    requires { length ar.now ≡ length ai.now }
+    requires { length ar.now ≡ length br.now }
+    requires { length ar.now ≡ length bi.now }
+    requires { length ar.now ≡ length or.old }
+    requires { length ar.now ≡ length oi.old }
+    ensures { length or.new ≡ length or.old }
+    ensures { length oi.new ≡ length oi.old }
+{
+    let n = ar.len();
+    let mut i16: usize = 0;
+    while i16 + 16 <= n {
+        let var_a = f32x8::from_slice(&ar[i16..i16 + 8]);
+        let vai_a = f32x8::from_slice(&ai[i16..i16 + 8]);
+        let vbr_a = f32x8::from_slice(&br[i16..i16 + 8]);
+        let vbi_a = f32x8::from_slice(&bi[i16..i16 + 8]);
+        let var_b = f32x8::from_slice(&ar[i16 + 8..i16 + 16]);
+        let vai_b = f32x8::from_slice(&ai[i16 + 8..i16 + 16]);
+        let vbr_b = f32x8::from_slice(&br[i16 + 8..i16 + 16]);
+        let vbi_b = f32x8::from_slice(&bi[i16 + 8..i16 + 16]);
+        let (vor_a, voi_a) = dsp_core::cmul_fma_f32x8(var_a, vai_a, vbr_a, vbi_a);
+        let (vor_b, voi_b) = dsp_core::cmul_fma_f32x8(var_b, vai_b, vbr_b, vbi_b);
+        vor_a.copy_to_slice(&mut or[i16..i16 + 8]);
+        voi_a.copy_to_slice(&mut oi[i16..i16 + 8]);
+        vor_b.copy_to_slice(&mut or[i16 + 8..i16 + 16]);
+        voi_b.copy_to_slice(&mut oi[i16 + 8..i16 + 16]);
+        i16 += 16;
+    }
+    let mut i8: usize = i16;
+    while i8 + 8 <= n {
+        let var = f32x8::from_slice(&ar[i8..i8 + 8]);
+        let vai = f32x8::from_slice(&ai[i8..i8 + 8]);
+        let vbr = f32x8::from_slice(&br[i8..i8 + 8]);
+        let vbi = f32x8::from_slice(&bi[i8..i8 + 8]);
+        let (vor, voi) = dsp_core::cmul_fma_f32x8(var, vai, vbr, vbi);
+        vor.copy_to_slice(&mut or[i8..i8 + 8]);
+        voi.copy_to_slice(&mut oi[i8..i8 + 8]);
+        i8 += 8;
+    }
+    let mut it: usize = i8;
+    while it < n {
+        let (sor, soi) = cmul_fma32_scalar(ar[it], ai[it], br[it], bi[it]);
+        or[it] = sor;
+        oi[it] = soi;
+        it += 1;
+    }
+}
+
+#[test]
+fn test_halide_fft_opt_smoke()
+    panics_only_if { ⊤ }
+{
+    let x0r: [f32; 20] = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+        11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0,
+    ];
+    let x0i: [f32; 20] = [
+        0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5,
+        10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5,
+    ];
+    let x1r: [f32; 20] = [
+        20.0, 19.0, 18.0, 17.0, 16.0, 15.0, 14.0, 13.0, 12.0, 11.0,
+        10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0,
+    ];
+    let x1i: [f32; 20] = [
+        -0.5, -1.5, -2.5, -3.5, -4.5, -5.5, -6.5, -7.5, -8.5, -9.5,
+        -10.5, -11.5, -12.5, -13.5, -14.5, -15.5, -16.5, -17.5, -18.5, -19.5,
+    ];
+    let mut y0r = [0.0f32; 20];
+    let mut y0i = [0.0f32; 20];
+    let mut y1r = [0.0f32; 20];
+    let mut y1i = [0.0f32; 20];
+    halide_fft_dft2_f32(&x0r, &x0i, &x1r, &x1i, &mut y0r, &mut y0i, &mut y1r, &mut y1i);
+    assert_eq!(y0r[0], 21.0);
+    assert_eq!(y0i[0], 0.0);
+    assert_eq!(y1r[0], -19.0);
+    assert_eq!(y1i[0], 1.0);
+    assert_eq!(y0r[8], 21.0);
+    assert_eq!(y0i[8], 0.0);
+    assert_eq!(y1r[8], -3.0);
+    assert_eq!(y1i[8], 17.0);
+    assert_eq!(y0r[19], 21.0);
+    assert_eq!(y0i[19], 0.0);
+    assert_eq!(y1r[19], 19.0);
+    assert_eq!(y1i[19], 39.0);
+
+    // Also exercise loop-i8 + loop-it on a 10-element subslice
+    halide_fft_dft2_f32(
+        &x0r[..10], &x0i[..10], &x1r[..10], &x1i[..10],
+        &mut y0r[..10], &mut y0i[..10], &mut y1r[..10], &mut y1i[..10],
+    );
+    assert_eq!(y0r[9], 21.0);
+    assert_eq!(y1r[9], -1.0);
+
+    // Twiddle: (3 + 4i) * (1 - 2i) = (3 - (-8)) + (-6 + 4)i = 11 - 2i
+    let ar: [f32; 20] = [3.0; 20];
+    let ai: [f32; 20] = [4.0; 20];
+    let br: [f32; 20] = [1.0; 20];
+    let bi: [f32; 20] = [-2.0; 20];
+    let mut or = [0.0f32; 20];
+    let mut oi = [0.0f32; 20];
+    halide_fft_twiddle_f32(&ar, &ai, &br, &bi, &mut or, &mut oi);
+    assert_eq!(or[0], 11.0);
+    assert_eq!(oi[0], -2.0);
+    assert_eq!(or[8], 11.0);
+    assert_eq!(oi[8], -2.0);
+    assert_eq!(or[16], 11.0);
+    assert_eq!(oi[16], -2.0);
+    assert_eq!(or[19], 11.0);
+    assert_eq!(oi[19], -2.0);
+
+    // Also exercise loop-i8 + loop-it on a 10-element subslice
+    halide_fft_twiddle_f32(
+        &ar[..10], &ai[..10], &br[..10], &bi[..10],
+        &mut or[..10], &mut oi[..10],
+    );
+    assert_eq!(or[9], 11.0);
+    assert_eq!(oi[9], -2.0);
+}
