@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌-◌, ◌≤◌
 from Rattle.halide_fft_opt.crate.given use
-    halide_fft_dft2_f32-given, halide_fft_twiddle_f32-given
+    halide_fft_dft2_f32-given, halide_fft_twiddle_f32-given, halide_fft_dft2_twiddle_f32-given
 from native.List use length
 from std.Path use ◌≡◌
 
@@ -48,5 +48,30 @@ halide_fft_twiddle_f32 = record {
     (now.it ≤ now.n)
     × (length now.or.old ≡ length now.args.or.old)
     × (length now.oi.old ≡ length now.args.oi.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub halide_fft_dft2_twiddle_f32 {𝓁} : halide_fft_dft2_twiddle_f32-given {𝓁, _}
+halide_fft_dft2_twiddle_f32 = record {
+  loop-i16 = λ now.
+    (now.i16 ≤ now.n)
+    × (length now.y0r.old ≡ length now.args.y0r.old)
+    × (length now.y0i.old ≡ length now.args.y0i.old)
+    × (length now.y1r.old ≡ length now.args.y1r.old)
+    × (length now.y1i.old ≡ length now.args.y1i.old);
+  loop-i16-measure = λ now. now.n - now.i16;
+  loop-i8 = λ now.
+    (now.i8 ≤ now.n)
+    × (length now.y0r.old ≡ length now.args.y0r.old)
+    × (length now.y0i.old ≡ length now.args.y0i.old)
+    × (length now.y1r.old ≡ length now.args.y1r.old)
+    × (length now.y1i.old ≡ length now.args.y1i.old);
+  loop-i8-measure = λ now. now.n - now.i8;
+  loop-it = λ now.
+    (now.it ≤ now.n)
+    × (length now.y0r.old ≡ length now.args.y0r.old)
+    × (length now.y0i.old ≡ length now.args.y0i.old)
+    × (length now.y1r.old ≡ length now.args.y1r.old)
+    × (length now.y1i.old ≡ length now.args.y1i.old);
   loop-it-measure = λ now. now.n - now.it;
 }

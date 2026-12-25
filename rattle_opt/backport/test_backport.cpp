@@ -44,6 +44,52 @@ __attribute__((noinline)) void scalar_twiddle_f32(
     }
 }
 
+__attribute__((noinline)) void scalar_fused_dft2_twiddle_f32(
+    const float* __restrict__ x0r,
+    const float* __restrict__ x0i,
+    const float* __restrict__ x1r,
+    const float* __restrict__ x1i,
+    const float* __restrict__ wr,
+    const float* __restrict__ wi,
+    float* __restrict__ y0r,
+    float* __restrict__ y0i,
+    float* __restrict__ y1r,
+    float* __restrict__ y1i,
+    std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        y0r[i] = x0r[i] + x1r[i];
+        y0i[i] = x0i[i] + x1i[i];
+        float t1r = x0r[i] - x1r[i];
+        float t1i = x0i[i] - x1i[i];
+        y1r[i] = t1r * wr[i] - t1i * wi[i];
+        y1i[i] = t1r * wi[i] + t1i * wr[i];
+    }
+}
+
+void exact_fma_dft2_twiddle_f32(
+    const float* x0r,
+    const float* x0i,
+    const float* x1r,
+    const float* x1i,
+    const float* wr,
+    const float* wi,
+    float* y0r,
+    float* y0i,
+    float* y1r,
+    float* y1i,
+    std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+        y0r[i] = x0r[i] + x1r[i];
+        y0i[i] = x0i[i] + x1i[i];
+        float t1r = x0r[i] - x1r[i];
+        float t1i = x0i[i] - x1i[i];
+        float neg_t1iwi = -(t1i * wi[i]);
+        y1r[i] = std::fma(t1r, wr[i], neg_t1iwi);
+        float t1iwr = t1i * wr[i];
+        y1i[i] = std::fma(t1r, wi[i], t1iwr);
+    }
+}
+
 __attribute__((noinline)) void backport_dft2_f32(
     const float* x0r,
     const float* x0i,
@@ -66,6 +112,22 @@ __attribute__((noinline)) void backport_twiddle_f32(
     float* out_i,
     std::size_t n) {
     halide_fft_backport::halide_fft_twiddle_f32(ar, ai, br, bi, out_r, out_i, n);
+}
+
+__attribute__((noinline)) void backport_dft2_twiddle_f32(
+    const float* x0r,
+    const float* x0i,
+    const float* x1r,
+    const float* x1i,
+    const float* wr,
+    const float* wi,
+    float* y0r,
+    float* y0i,
+    float* y1r,
+    float* y1i,
+    std::size_t n) {
+    halide_fft_backport::halide_fft_dft2_twiddle_f32(
+        x0r, x0i, x1r, x1i, wr, wi, y0r, y0i, y1r, y1i, n);
 }
 
 template <typename F>
@@ -165,6 +227,38 @@ int main() {
 
     float twiddle_err = std::max(max_abs_diff(sor, bor), max_abs_diff(soi, boi));
 
+    std::vector<float> t1r_scratch(N), t1i_scratch(N);
+    std::vector<float> uy0r(N), uy0i(N), uy1r(N), uy1i(N);
+    std::vector<float> fy0r(N), fy0i(N), fy1r(N), fy1i(N);
+    std::vector<float> ey0r_ref(N), ey0i_ref(N), ey1r_ref(N), ey1i_ref(N);
+    std::vector<float> bfy0r(N), bfy0i(N), bfy1r(N), bfy1i(N);
+
+    scalar_dft2_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                    uy0r.data(), uy0i.data(), t1r_scratch.data(), t1i_scratch.data(), N);
+    scalar_twiddle_f32(t1r_scratch.data(), t1i_scratch.data(), br.data(), bi.data(),
+                       uy1r.data(), uy1i.data(), N);
+    scalar_fused_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                                  br.data(), bi.data(),
+                                  fy0r.data(), fy0i.data(), fy1r.data(), fy1i.data(), N);
+    exact_fma_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                               br.data(), bi.data(),
+                               ey0r_ref.data(), ey0i_ref.data(), ey1r_ref.data(), ey1i_ref.data(), N);
+    backport_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                              br.data(), bi.data(),
+                              bfy0r.data(), bfy0i.data(), bfy1r.data(), bfy1i.data(), N);
+
+    float fused_exact_err = std::max({
+        max_abs_diff(ey0r_ref, bfy0r),
+        max_abs_diff(ey0i_ref, bfy0i),
+        max_abs_diff(ey1r_ref, bfy1r),
+        max_abs_diff(ey1i_ref, bfy1i),
+    });
+    if (!vec_ieee_equal(ey0r_ref, bfy0r) || !vec_ieee_equal(ey0i_ref, bfy0i) ||
+        !vec_ieee_equal(ey1r_ref, bfy1r) || !vec_ieee_equal(ey1i_ref, bfy1i)) {
+        std::fprintf(stderr, "64K bit-exact IEEE-754 check failed for halide_fft_dft2_twiddle_f32\n");
+        return 1;
+    }
+
     // Verify tail handling on non-multiple-of-16 lengths (0, 1, 7, 8, 15, 16, 17, 20).
     for (std::size_t tail_n : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{8},
                                std::size_t{15}, std::size_t{16}, std::size_t{17}, std::size_t{20}}) {
@@ -181,9 +275,21 @@ int main() {
         scalar_twiddle_f32(x0r.data(), x0i.data(), br.data(), bi.data(), tor_s.data(), toi_s.data(), tail_n);
         backport_twiddle_f32(x0r.data(), x0i.data(), br.data(), bi.data(), tor_b.data(), toi_b.data(), tail_n);
         bool ok_tw = vec_ieee_equal(tor_s, tor_b) && vec_ieee_equal(toi_s, toi_b);
-        if (!ok_dft2 || !ok_tw) {
-            std::fprintf(stderr, "Tail IEEE-754 check failed for N=%zu (dft2=%d, twiddle=%d)\n",
-                         tail_n, ok_dft2 ? 1 : 0, ok_tw ? 1 : 0);
+
+        std::vector<float> tfy0r_s(tail_n), tfy0i_s(tail_n), tfy1r_s(tail_n), tfy1i_s(tail_n);
+        std::vector<float> tfy0r_b(tail_n), tfy0i_b(tail_n), tfy1r_b(tail_n), tfy1i_b(tail_n);
+        exact_fma_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                                   br.data(), bi.data(),
+                                   tfy0r_s.data(), tfy0i_s.data(), tfy1r_s.data(), tfy1i_s.data(), tail_n);
+        backport_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                                  br.data(), bi.data(),
+                                  tfy0r_b.data(), tfy0i_b.data(), tfy1r_b.data(), tfy1i_b.data(), tail_n);
+        bool ok_fused = vec_ieee_equal(tfy0r_s, tfy0r_b) && vec_ieee_equal(tfy0i_s, tfy0i_b) &&
+                        vec_ieee_equal(tfy1r_s, tfy1r_b) && vec_ieee_equal(tfy1i_s, tfy1i_b);
+
+        if (!ok_dft2 || !ok_tw || !ok_fused) {
+            std::fprintf(stderr, "Tail IEEE-754 check failed for N=%zu (dft2=%d, twiddle=%d, fused=%d)\n",
+                         tail_n, ok_dft2 ? 1 : 0, ok_tw ? 1 : 0, ok_fused ? 1 : 0);
             return 1;
         }
     }
@@ -242,7 +348,32 @@ int main() {
             std::fprintf(stderr, "Edge-case IEEE-754 check failed for twiddle\n");
             return 1;
         }
-        std::printf("Edge-case & tail IEEE-754 audit PASSED (lengths: 0,1,7,8,15,16,17,20; +/-0.0, +/-Inf, NaN)\n");
+
+        // Fused dft2 + twiddle edge cases against explicit FMA reference.
+        const std::vector<float> ewr = {
+            PZERO, NZERO, 1.0f, -1.0f, PINF, NINF, PZERO, NZERO,
+            QNAN,  2.0f,  PZERO, NZERO, PINF, NINF, 0.5f, QNAN,
+            1.0f,  -1.0f, PINF,  QNAN
+        };
+        const std::vector<float> ewi = {
+            NZERO, PZERO, -1.0f, 1.0f, NINF, PINF, NZERO, PZERO,
+            -2.0f, QNAN,  PINF,  NINF, PZERO, NZERO, QNAN, 0.5f,
+            NZERO, PZERO, NINF,  -0.5f
+        };
+        std::vector<float> efy0r_s(en), efy0i_s(en), efy1r_s(en), efy1i_s(en);
+        std::vector<float> efy0r_b(en), efy0i_b(en), efy1r_b(en), efy1i_b(en);
+        exact_fma_dft2_twiddle_f32(ex0r.data(), ex0i.data(), ex1r.data(), ex1i.data(),
+                                   ewr.data(), ewi.data(),
+                                   efy0r_s.data(), efy0i_s.data(), efy1r_s.data(), efy1i_s.data(), en);
+        backport_dft2_twiddle_f32(ex0r.data(), ex0i.data(), ex1r.data(), ex1i.data(),
+                                  ewr.data(), ewi.data(),
+                                  efy0r_b.data(), efy0i_b.data(), efy1r_b.data(), efy1i_b.data(), en);
+        if (!vec_ieee_equal(efy0r_s, efy0r_b) || !vec_ieee_equal(efy0i_s, efy0i_b) ||
+            !vec_ieee_equal(efy1r_s, efy1r_b) || !vec_ieee_equal(efy1i_s, efy1i_b)) {
+            std::fprintf(stderr, "Edge-case IEEE-754 check failed for dft2_twiddle\n");
+            return 1;
+        }
+        std::printf("Edge-case & tail IEEE-754 audit PASSED (dft2, twiddle, dft2_twiddle; lengths: 0,1,7,8,15,16,17,20; +/-0.0, +/-Inf, NaN)\n");
     }
 
     double scalar_dft2_ns = bench_median_ns_per_elem([&]() {
@@ -267,13 +398,41 @@ int main() {
         clobber(bor.data());
     }, N, WARMUP, ITERS);
 
-    std::printf("N = %zu, warmup = %d, iters = %d\n", N, WARMUP, ITERS);
-    std::printf("halide_fft_dft2_f32:    max_abs_err = %.3e | C++ scalar = %.4f ns/elem | C++ AVX2+FMA backport = %.4f ns/elem | speedup = %.2fx\n",
-                dft2_err, scalar_dft2_ns, backport_dft2_ns, scalar_dft2_ns / backport_dft2_ns);
-    std::printf("halide_fft_twiddle_f32: max_abs_err = %.3e | C++ scalar = %.4f ns/elem | C++ AVX2+FMA backport = %.4f ns/elem | speedup = %.2fx\n",
-                twiddle_err, scalar_twiddle_ns, backport_twiddle_ns, scalar_twiddle_ns / backport_twiddle_ns);
+    double unfused_cpp_ns = bench_median_ns_per_elem([&]() {
+        scalar_dft2_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                        uy0r.data(), uy0i.data(), t1r_scratch.data(), t1i_scratch.data(), N);
+        scalar_twiddle_f32(t1r_scratch.data(), t1i_scratch.data(), br.data(), bi.data(),
+                           uy1r.data(), uy1i.data(), N);
+        clobber(uy0r.data());
+        clobber(uy1r.data());
+    }, N, WARMUP, ITERS);
 
-    if (dft2_err > 1e-6f || twiddle_err > 1e-6f) {
+    double fused_cpp_ns = bench_median_ns_per_elem([&]() {
+        scalar_fused_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                                      br.data(), bi.data(),
+                                      fy0r.data(), fy0i.data(), fy1r.data(), fy1i.data(), N);
+        clobber(fy0r.data());
+        clobber(fy1r.data());
+    }, N, WARMUP, ITERS);
+
+    double backport_fused_ns = bench_median_ns_per_elem([&]() {
+        backport_dft2_twiddle_f32(x0r.data(), x0i.data(), x1r.data(), x1i.data(),
+                                  br.data(), bi.data(),
+                                  bfy0r.data(), bfy0i.data(), bfy1r.data(), bfy1i.data(), N);
+        clobber(bfy0r.data());
+        clobber(bfy1r.data());
+    }, N, WARMUP, ITERS);
+
+    std::printf("N = %zu, warmup = %d, iters = %d\n", N, WARMUP, ITERS);
+    std::printf("halide_fft_dft2_f32:         max_abs_err = %.3e | C++ scalar = %.4f ns/elem | C++ AVX2+FMA backport = %.4f ns/elem | speedup = %.2fx\n",
+                dft2_err, scalar_dft2_ns, backport_dft2_ns, scalar_dft2_ns / backport_dft2_ns);
+    std::printf("halide_fft_twiddle_f32:      max_abs_err = %.3e | C++ scalar = %.4f ns/elem | C++ AVX2+FMA backport = %.4f ns/elem | speedup = %.2fx\n",
+                twiddle_err, scalar_twiddle_ns, backport_twiddle_ns, scalar_twiddle_ns / backport_twiddle_ns);
+    std::printf("halide_fft_dft2_twiddle_f32: max_abs_err = %.3e (bit-exact vs FMA ref) | Unfused 2-pass C++ = %.4f ns/elem | Fused 1-pass C++ = %.4f ns/elem | Backport AVX2+FMA = %.4f ns/elem | vs unfused = %.2fx | vs fused C++ = %.2fx\n",
+                fused_exact_err, unfused_cpp_ns, fused_cpp_ns, backport_fused_ns,
+                unfused_cpp_ns / backport_fused_ns, fused_cpp_ns / backport_fused_ns);
+
+    if (dft2_err > 1e-6f || twiddle_err > 1e-6f || fused_exact_err != 0.0f) {
         std::fprintf(stderr, "Accuracy check failed!\n");
         return 1;
     }
