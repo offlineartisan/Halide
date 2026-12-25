@@ -29,14 +29,14 @@ using twiddle_fn = void (*)(
     float* out_i, size_t out_i_len);
 
 __attribute__((noinline)) void cpp_dft2_f32(
-    const float* x0r,
-    const float* x0i,
-    const float* x1r,
-    const float* x1i,
-    float* y0r,
-    float* y0i,
-    float* y1r,
-    float* y1i,
+    const float* __restrict__ x0r,
+    const float* __restrict__ x0i,
+    const float* __restrict__ x1r,
+    const float* __restrict__ x1i,
+    float* __restrict__ y0r,
+    float* __restrict__ y0i,
+    float* __restrict__ y1r,
+    float* __restrict__ y1i,
     size_t n) {
     for (size_t i = 0; i < n; ++i) {
         y0r[i] = x0r[i] + x1r[i];
@@ -47,12 +47,12 @@ __attribute__((noinline)) void cpp_dft2_f32(
 }
 
 __attribute__((noinline)) void cpp_twiddle_f32(
-    const float* ar,
-    const float* ai,
-    const float* br,
-    const float* bi,
-    float* out_r,
-    float* out_i,
+    const float* __restrict__ ar,
+    const float* __restrict__ ai,
+    const float* __restrict__ br,
+    const float* __restrict__ bi,
+    float* __restrict__ out_r,
+    float* __restrict__ out_i,
     size_t n) {
     for (size_t i = 0; i < n; ++i) {
         out_r[i] = ar[i] * br[i] - ai[i] * bi[i];
